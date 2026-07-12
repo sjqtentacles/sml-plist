@@ -1,0 +1,6 @@
+(* Source files for the sml-plist library, in dependency order. *)
+
+$(SML_LIB)/basis/basis.mlb
+
+plist.sig
+plist.sml
