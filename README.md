@@ -144,14 +144,14 @@ examples/
   demo.sml     build + serialize a value; parse a fixed XML plist document
 test/
   harness.sml  shared assertion harness
-  test.sml     round-trip + fixed-document + edge-case vectors (114 checks)
+  test.sml     round-trip + fixed-document + edge-case vectors (119 checks)
   entry.sml / main.sml
 tools/polybuild  Poly/ML build wrapper
 ```
 
 ## Tests
 
-114 deterministic checks: round-trip (`parseXml` after `toXmlString`, compared
+119 deterministic checks: round-trip (`parseXml` after `toXmlString`, compared
 with `eq`) over hand-built `value` trees covering every variant -- scalars,
 `data` (base64, including all 256 byte values and edge-length inputs),
 nested arrays/dicts, duplicate dict keys, and big `IntInf` integers beyond

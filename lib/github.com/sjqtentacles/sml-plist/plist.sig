@@ -47,7 +47,8 @@ sig
      NONE on any malformed input -- unknown tags, mismatched open/close tags,
      unknown entities, an `&` that starts no reference, unparseable numbers,
      invalid base64 in a <data> element, etc. A leading UTF-8 byte-order mark
-     is skipped. *)
+     is skipped. CR LF and a lone CR are read as a line feed, as XML requires;
+     `&#13;` gives a carriage return. *)
   val parseXml : string -> value option
 
   (* Serialize a value as a complete XML plist document, including the

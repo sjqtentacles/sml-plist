@@ -280,6 +280,14 @@ struct
         case parseXml (toXmlString v) of SOME v' => eq (v, v') | NONE => false
       val () = Harness.check "carriage return round-trips"
                  (List.all trips [PString "a\r\nb", PDict [("k\r", PBool true)], PDate "a\rb & c"])
+      val () = checkString "CR LF is read as a line feed" ("<string>a\r\nb</string>", "a\nb")
+      val () = checkString "lone CR is read as a line feed" ("<string>\ra\r\r\nb\r</string>", "\na\n\nb\n")
+      val () = checkString "CR LF in CDATA" ("<string><![CDATA[a\r\nb]]></string>", "a\nb")
+      val () = checkString "CR written as a reference" ("<string>a&#13;\r\nb</string>", "a\r\nb")
+      val () = Harness.check "a CR LF file gains no carriage returns when rewritten"
+                 (case parseXml "<plist>\r\n<string>a\r\nb</string>\r\n</plist>\r\n" of
+                      SOME v => String.isSubstring "<string>a\nb</string>" (toXmlString v)
+                    | NONE => false)
       fun writes name v = Harness.check name (toXml v = SOME (toXmlString v))
       fun refuses name v = Harness.check name (toXml v = NONE)
       val () = writes "tab, line feed and carriage return" (PString "\t\n\r ~\127")

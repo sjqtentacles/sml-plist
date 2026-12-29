@@ -387,8 +387,21 @@ struct
   (* ---------------------------------------------------------------- *)
   (* parsing *)
 
-  fun parseXml (input : string) : value option =
+  (* XML 1.0 section 2.11: CR LF and a lone CR in the document both stand for a
+     line feed; a carriage return in the data is written &#13; *)
+  fun normalizeNewlines s =
     let
+      fun go (#"\r" :: #"\n" :: rest, acc) = go (rest, #"\n" :: acc)
+        | go (#"\r" :: rest, acc) = go (rest, #"\n" :: acc)
+        | go (c :: rest, acc) = go (rest, c :: acc)
+        | go ([], acc) = String.implode (List.rev acc)
+    in
+      if CharVector.exists (fn c => c = #"\r") s then go (String.explode s, []) else s
+    end
+
+  fun parseXml (document : string) : value option =
+    let
+      val input = normalizeNewlines document
       exception PErr
       val len = String.size input
       val pos = ref 0
