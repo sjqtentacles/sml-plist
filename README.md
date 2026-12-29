@@ -142,14 +142,14 @@ examples/
   demo.sml     build + serialize a value; parse a fixed XML plist document
 test/
   harness.sml  shared assertion harness
-  test.sml     round-trip + fixed-document + edge-case vectors (39 checks)
+  test.sml     round-trip + fixed-document + edge-case vectors (84 checks)
   entry.sml / main.sml
 tools/polybuild  Poly/ML build wrapper
 ```
 
 ## Tests
 
-39 deterministic checks: round-trip (`parseXml` after `toXmlString`, compared
+84 deterministic checks: round-trip (`parseXml` after `toXmlString`, compared
 with `eq`) over hand-built `value` trees covering every variant -- scalars,
 `data` (base64, including all 256 byte values and edge-length inputs),
 nested arrays/dicts, duplicate dict keys, and big `IntInf` integers beyond
@@ -158,7 +158,8 @@ documented at Apple's "About Property Lists" developer docs / the `plist(5)`
 man page / Wikipedia's "Property list" article) decoded and checked against
 the expected `value`; and edge cases (missing prolog/DOCTYPE, self-closing
 empty containers, unterminated tags, empty input, unknown tags, invalid
-base64, and entity unescaping). Run `make all-tests` to verify identical
+base64, entity unescaping, numeric character references, comments and
+CDATA); and exact round trips and correct rounding for reals. Run `make all-tests` to verify identical
 output under both compilers.
 
 ## License

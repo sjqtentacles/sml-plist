@@ -2,12 +2,12 @@
    and serializer.
 
    No external XML library is used: plist's XML subset is small (eight tag
-   names, no namespaces, no processing instructions besides the prolog) so a
+   names, no namespaces) so a
    focused recursive-descent scanner over the raw string is simpler than
    pulling in a general XML parser. All scanning is bounds-checked; malformed
    input yields `NONE` rather than raising.
 
-   Base64 (for `<data>`) and a fixed-decimal real formatter/parser are
+   Base64 (for `<data>`) and an exact decimal real formatter/parser are
    implemented locally (arithmetic only, no bitwise ops on `int`, per this
    fleet's MLton-32-bit-int convention) so encode/decode is identical on
    MLton and Poly/ML. *)
@@ -51,6 +51,51 @@ struct
                  | _ => String.str c)
       s
 
+  exception BadCharRef
+
+  (* UTF-8 encoding of a code point; raises BadCharRef for anything outside
+     the XML 1.0 `Char` production *)
+  fun utf8 code =
+    let
+      fun chr n = String.str (Char.chr n)
+      fun tail n = chr (128 + n mod 64)
+      val ok = code = 9 orelse code = 10 orelse code = 13
+               orelse (code >= 32 andalso code < 0xD800)
+               orelse (code >= 0xE000 andalso code < 0xFFFE)
+               orelse (code >= 0x10000 andalso code <= 0x10FFFF)
+    in
+      if not ok then raise BadCharRef
+      else if code < 0x80 then chr code
+      else if code < 0x800 then chr (0xC0 + code div 64) ^ tail code
+      else if code < 0x10000 then
+        chr (0xE0 + code div 4096) ^ tail (code div 64) ^ tail code
+      else
+        chr (0xF0 + code div 262144) ^ tail (code div 4096)
+        ^ tail (code div 64) ^ tail code
+    end
+
+  (* the text of a numeric reference after '#', e.g. "65" or "x41". The
+     accumulator stops at the first value past 10FFFF, so it never overflows
+     a 32-bit int. *)
+  fun decodeCharRef s =
+    let
+      val hex = String.isPrefix "x" s orelse String.isPrefix "X" s
+      val digits = if hex then String.extract (s, 1, NONE) else s
+      val base = if hex then 16 else 10
+      fun digit c =
+        if Char.isDigit c then Char.ord c - Char.ord #"0"
+        else if hex andalso Char.isHexDigit c
+        then Char.ord (Char.toLower c) - Char.ord #"a" + 10
+        else raise BadCharRef
+      fun step (c, acc) =
+        let val n = acc * base + digit c
+        in if n > 0x10FFFF then raise BadCharRef else n end
+    in
+      if digits = "" then raise BadCharRef
+      else utf8 (List.foldl step 0 (String.explode digits))
+    end
+
+  (* raises BadCharRef on an invalid numeric character reference *)
   fun unescapeText s =
     let
       val len = String.size s
@@ -77,22 +122,7 @@ struct
                       | "apos" => go (j + 1, "'" :: acc)
                       | _ =>
                           if String.size ent > 1 andalso String.sub (ent, 0) = #"#" then
-                            let
-                              val numPart = String.extract (ent, 1, NONE)
-                              val codeOpt =
-                                if String.size numPart > 0
-                                   andalso (String.sub (numPart, 0) = #"x"
-                                            orelse String.sub (numPart, 0) = #"X")
-                                then Int.fromString ("0x" ^ String.extract (numPart, 1, NONE))
-                                else Int.fromString numPart
-                            in
-                              case codeOpt of
-                                  SOME code =>
-                                    if code >= 0 andalso code < 256
-                                    then go (j + 1, String.str (Char.chr code) :: acc)
-                                    else go (j + 1, "?" :: acc)
-                                | NONE => go (j + 1, "&" :: acc)
-                            end
+                            go (j + 1, decodeCharRef (String.extract (ent, 1, NONE)) :: acc)
                           else go (j + 1, "&" :: acc)
                   end
           end
@@ -177,12 +207,105 @@ struct
     end
 
   (* ---------------------------------------------------------------- *)
-  (* number formatting (mirrors the fleet's fmtReal convention: fixed
-     decimal, always a '.', leading '-' rather than '~') *)
+  (* real numbers: exact decimal -> double conversion, and a formatter whose
+     output always converts back to the same double *)
 
+  (* `digits` (decimal digits only) scaled by 10^exp10, correctly rounded
+     (half to even). Overflow gives infinity, underflow gives zero. *)
+  fun decimalToReal (digits, exp10 : IntInf.int) : real =
+    let
+      val sig0 = Substring.dropl (fn c => c = #"0") (Substring.full digits)
+      val nd = Substring.size sig0
+      val magnitude = exp10 + IntInf.fromInt nd  (* value < 10^magnitude *)
+    in
+      if nd = 0 orelse magnitude < ~330 then 0.0
+      else if magnitude > 310 then Real.posInf
+      else
+        let
+          (* A midpoint between two doubles has fewer than 800 significant
+             digits, so later ones only matter if one of them is nonzero; a
+             single extra 1 then stands for them all. *)
+          val keep = 800
+          val (ds, e) =
+            if nd <= keep then (Substring.string sig0, exp10)
+            else
+              let
+                val (kept, dropped) = Substring.splitAt (sig0, keep)
+                val zeros =
+                  Substring.isEmpty (Substring.dropl (fn c => c = #"0") dropped)
+              in
+                (Substring.string kept ^ (if zeros then "0" else "1"),
+                 exp10 + IntInf.fromInt (nd - keep - 1))
+              end
+          val m =
+            List.foldl
+              (fn (c, acc) => acc * 10 + IntInf.fromInt (Char.ord c - Char.ord #"0"))
+              (0 : IntInf.int) (String.explode ds)
+          fun pow (b : IntInf.int, k) = IntInf.pow (b, IntInf.toInt k)
+          val (num, den) =
+            if e >= 0 then (m * pow (10, e), 1 : IntInf.int) else (m, pow (10, ~e))
+          val two53 = IntInf.pow (2, 53)
+          (* round num/den to q * 2^k, with q <= 2^53 and k >= ~1074 *)
+          fun scale k =
+            let
+              val (n, d) =
+                if k >= 0 then (num, den * IntInf.pow (2, k))
+                else (num * IntInf.pow (2, ~k), den)
+              val (q, r) = IntInf.divMod (n, d)
+            in
+              if q >= two53 then scale (k + 1)
+              else if 2 * r > d orelse (2 * r = d andalso q mod 2 = 1) then (q + 1, k)
+              else (q, k)
+            end
+          val (q, k) =
+            scale (Int.max (~1074, IntInf.log2 num - IntInf.log2 den - 53))
+          fun pow2 k =
+            let
+              val base = if k < 0 then 0.5 else 2.0
+              fun go (0, acc) = acc
+                | go (i, acc) = go (i - 1, acc * base)
+            in go (Int.abs k, 1.0) end
+        in Real.fromLargeInt q * pow2 k end
+    end
+
+  (* Fixed 9-decimal form when that is exact enough to read back as the same
+     double, otherwise the fewest significant digits (at most 17) that are.
+     Always a leading '-' rather than '~'. *)
   fun fmtReal r =
-    let val s = Real.fmt (StringCvt.FIX (SOME 9)) r
-    in if String.isPrefix "~" s then "-" ^ String.extract (s, 1, NONE) else s end
+    if Real.isNan r then "nan"
+    else if Real.== (r, Real.posInf) then "+infinity"
+    else if Real.== (r, Real.negInf) then "-infinity"
+    else
+      let
+        val a = Real.abs r
+        (* a * 10^9 to the nearest integer, computed exactly: the Basis FIX
+           output for very large reals is not the same on every compiler *)
+        val {man, exp} = Real.toManExp a
+        val m = Real.toLargeInt IEEEReal.TO_ZERO (man * 9007199254740992.0) * 1000000000
+        val nano =
+          if exp >= 53 then m * IntInf.pow (2, exp - 53)
+          else let val d = IntInf.pow (2, 53 - exp) in (2 * m + d) div (2 * d) end
+        val nanoDigits = IntInf.toString nano
+        val padded = StringCvt.padLeft #"0" 10 nanoDigits
+        val whole = String.size padded - 9
+        val fixed = String.substring (padded, 0, whole) ^ "." ^ String.extract (padded, whole, NONE)
+        fun shortest n =
+          let
+            val s = Real.fmt (StringCvt.SCI (SOME (n - 1))) a
+            val (mant, ex) = Substring.splitl (fn c => c <> #"E") (Substring.full s)
+            val mant = Substring.string mant
+            val ex = valOf (Int.fromString (Substring.string (Substring.triml 1 ex)))
+            val digits = String.translate (fn #"." => "" | c => String.str c) mant
+          in
+            if n >= 17
+               orelse Real.== (decimalToReal (digits, IntInf.fromInt (ex - (n - 1))), a)
+            then
+              mant ^ (if n = 1 then ".0" else "") ^ "e"
+              ^ (if ex < 0 then "-" else "") ^ Int.toString (Int.abs ex)
+            else shortest (n + 1)
+          end
+        val body = if Real.== (decimalToReal (nanoDigits, ~9), a) then fixed else shortest 1
+      in if Real.signBit r then "-" ^ body else body end
 
   fun fmtInt (n : IntInf.int) =
     let val s = IntInf.toString n
@@ -255,19 +378,26 @@ struct
                      else go (i + 1)
         in go from end
 
-      (* skip <?xml ...?>, <!DOCTYPE ...>/<!-- ... -->, and whitespace *)
-      fun skipMisc () =
+      (* at `opening`: move past the next `closing` *)
+      fun skipPast (opening, closing) =
+        case findLit closing (!pos + String.size opening) of
+            NONE => raise PErr
+          | SOME i => pos := i + String.size closing
+
+      (* skip whitespace, comments and processing instructions *)
+      fun skipSpace () =
         let val () = skipWs ()
         in
-          if startsWith "<?" then
-            (case findLit "?>" (!pos) of
-                 NONE => raise PErr
-               | SOME i => (pos := i + 2; skipMisc ()))
-          else if startsWith "<!--" then
-            (case findLit "-->" (!pos) of
-                 NONE => raise PErr
-               | SOME i => (pos := i + 3; skipMisc ()))
-          else if startsWith "<!" then
+          if startsWith "<?" then (skipPast ("<?", "?>"); skipSpace ())
+          else if startsWith "<!--" then (skipPast ("<!--", "-->"); skipSpace ())
+          else ()
+        end
+
+      (* as skipSpace, and also <!DOCTYPE ...> *)
+      fun skipMisc () =
+        let val () = skipSpace ()
+        in
+          if startsWith "<!" then
             (case findLit ">" (!pos) of
                  NONE => raise PErr
                | SOME i => (pos := i + 1; skipMisc ()))
@@ -314,7 +444,7 @@ struct
 
       fun expectCloseTag name =
         let
-          val () = skipWs ()
+          val () = skipSpace ()
           val () = expectLit ("</" ^ name)
           val () = skipWs ()
         in expectLit ">" end
@@ -328,6 +458,34 @@ struct
                 let val text = String.substring (input, !pos, i - !pos)
                 in pos := i + String.size closeTag; text end
         end
+
+      (* character data of <string> and <key>: references are decoded, CDATA
+         sections are taken literally, comments and PIs are dropped *)
+      fun readCharData name =
+        let
+          val closeTag = "</" ^ name ^ ">"
+          fun upTo from = unescapeText (String.substring (input, from, !pos - from))
+          fun go (from, acc) =
+            if atEnd () then raise PErr
+            else if cur () <> #"<" then (advance (); go (from, acc))
+            else if startsWith closeTag then
+              let val text = upTo from
+              in pos := !pos + String.size closeTag; String.concat (List.rev (text :: acc)) end
+            else if startsWith "<![CDATA[" then
+              let
+                val text = upTo from
+                val start = !pos + 9
+                val () = skipPast ("<![CDATA[", "]]>")
+                val raw = String.substring (input, start, !pos - 3 - start)
+              in go (!pos, raw :: text :: acc) end
+            else if startsWith "<!--" then
+              let val text = upTo from
+              in skipPast ("<!--", "-->"); go (!pos, text :: acc) end
+            else if startsWith "<?" then
+              let val text = upTo from
+              in skipPast ("<?", "?>"); go (!pos, text :: acc) end
+            else (advance (); go (from, acc))
+        in go (!pos, []) end
 
       fun parseIntInf str =
         let
@@ -373,31 +531,30 @@ struct
           val expDigits = if hasExp then String.substring (s, expDigStart, expDigEnd - expDigStart) else ""
           val validEnd = if hasExp then expDigEnd else fracEnd
         in
-          if intDigits = "" orelse validEnd <> n
+          if s = "nan" then Real.posInf - Real.posInf
+          else if s = "+infinity" then Real.posInf
+          else if s = "-infinity" then Real.negInf
+          else if intDigits = "" orelse validEnd <> n
              orelse (hasFrac andalso fracDigits = "")
              orelse (hasExp andalso expDigits = "")
           then raise PErr
           else
             let
-              fun digitsToReal ds =
-                List.foldl (fn (c, acc) => acc * 10.0 + Real.fromInt (Char.ord c - Char.ord #"0"))
-                           0.0 (String.explode ds)
-              val mantissa = digitsToReal (intDigits ^ fracDigits)
-              val fracLen = String.size fracDigits
-              fun pow10 k = if k <= 0 then 1.0 else 10.0 * pow10 (k - 1)
-              val scaled = mantissa / pow10 fracLen
-              val expVal = if hasExp then
-                             (case Int.fromString expDigits of SOME e => e | NONE => raise PErr)
-                           else 0
+              (* An exponent of more than 10 digits swamps any input's length;
+                 decimalToReal turns it into zero or infinity. *)
+              val sigExp = Substring.dropl (fn c => c = #"0") (Substring.full expDigits)
+              val expVal =
+                if Substring.size sigExp > 10 then IntInf.pow (10, 10)
+                else Option.getOpt (IntInf.fromString (Substring.string sigExp), 0)
               val signedExp = if expNeg then ~expVal else expVal
-              val withExp = if signedExp >= 0 then scaled * pow10 signedExp
-                            else scaled / pow10 (~signedExp)
-            in if neg then ~withExp else withExp end
+              val v = decimalToReal (intDigits ^ fracDigits,
+                                     signedExp - IntInf.fromInt (String.size fracDigits))
+            in if neg then ~v else v end
         end
 
       fun parseValue () =
         let
-          val () = skipWs ()
+          val () = skipSpace ()
           val (name, selfClosing) = readOpenTag ()
         in
           case name of
@@ -406,7 +563,7 @@ struct
                 else
                   let
                     fun loop acc =
-                      let val () = skipWs ()
+                      let val () = skipSpace ()
                       in
                         if startsWith "</dict>" then
                           (pos := !pos + String.size "</dict>"; PDict (List.rev acc))
@@ -414,8 +571,7 @@ struct
                           let
                             val (kname, kself) = readOpenTag ()
                             val () = if kname <> "key" then raise PErr else ()
-                            val keyText = if kself then "" else readTextUntilClose "key"
-                            val key = unescapeText keyText
+                            val key = if kself then "" else readCharData "key"
                             val v = parseValue ()
                           in loop ((key, v) :: acc) end
                       end
@@ -425,7 +581,7 @@ struct
                 else
                   let
                     fun loop acc =
-                      let val () = skipWs ()
+                      let val () = skipSpace ()
                       in
                         if startsWith "</array>" then
                           (pos := !pos + String.size "</array>"; PArray (List.rev acc))
@@ -433,7 +589,7 @@ struct
                       end
                   in loop [] end
             | "string" =>
-                if selfClosing then PString "" else PString (unescapeText (readTextUntilClose "string"))
+                if selfClosing then PString "" else PString (readCharData "string")
             | "integer" =>
                 if selfClosing then raise PErr else PInt (parseIntInf (readTextUntilClose "integer"))
             | "real" =>
@@ -462,9 +618,8 @@ struct
            else
              let
                val v = parseValue ()
-               val () = skipWs ()
                val () = expectCloseTag "plist"
-               val () = skipWs ()
+               val () = skipSpace ()
              in if atEnd () then v else raise PErr end
        in SOME v end)
       handle _ => NONE
