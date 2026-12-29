@@ -178,6 +178,100 @@ struct
         case parseXml "<plist version=\"1.0\"><string>a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;</string></plist>" of
             SOME (PString "a & b <c> \"d\" 'e'") => Harness.check "entity unescaping" true
           | _ => Harness.check "entity unescaping" false
+
+      fun inPlist body = parseXml ("<plist version=\"1.0\">" ^ body ^ "</plist>")
+      fun checkString name (body, want) =
+        case inPlist body of
+            SOME (PString s) => Harness.checkString name (want, s)
+          | _ => Harness.check name false
+      fun checkNone name body = Harness.check name (not (isSome (inPlist body)))
+      (* exact, unlike Plist.eq *)
+      fun checkExact name (body, want) =
+        case inPlist ("<real>" ^ body ^ "</real>") of
+            SOME (PReal r) =>
+              Harness.check name (Real.== (r, want) andalso Real.signBit r = Real.signBit want)
+          | _ => Harness.check name false
+      fun checkRealTrip name r =
+        case parseXml (toXmlString (PReal r)) of
+            SOME (PReal r') =>
+              Harness.check name
+                ((Real.isNan r andalso Real.isNan r')
+                 orelse (Real.== (r, r') andalso Real.signBit r = Real.signBit r'))
+          | _ => Harness.check name false
+
+      val () = section "Parse: numeric character references"
+      val () = checkString "hex reference" ("<string>&#x41;&#x6a;&#x6A;</string>", "Ajj")
+      val () = checkString "decimal reference" ("<string>&#65;</string>", "A")
+      val () = checkString "1-byte/2-byte boundary"
+                 ("<string>&#x7F;&#x80;</string>", "\127\194\128")
+      val () = checkString "2-byte/3-byte boundary"
+                 ("<string>&#x7FF;&#x800;</string>", "\223\191\224\160\128")
+      val () = checkString "em dash is UTF-8" ("<string>&#8212;</string>", "\226\128\148")
+      val () = checkString "4-byte limits"
+                 ("<string>&#x10000;&#x10FFFF;</string>", "\240\144\128\128\244\143\191\191")
+      val () = checkNone "past U+10FFFF" "<string>&#x110000;</string>"
+      val () = checkNone "past 32-bit int" "<string>&#9999999999;</string>"
+      val () = checkNone "surrogate" "<string>&#xD800;</string>"
+      val () = checkNone "NUL reference" "<string>&#0;</string>"
+      val () = checkNone "non-hex digit" "<string>&#x4G;</string>"
+      val () = checkNone "hex digit in decimal reference" "<string>&#4A;</string>"
+      val () = checkNone "bad reference in a key" "<dict><key>&#0;</key><true/></dict>"
+
+      val () = section "Comments, processing instructions and CDATA"
+      val () =
+        case inPlist "<!-- a --><dict><!-- b --><key>a</key><?pi x?><array><!-- c --><true/><!-- d --></array><!-- e --></dict><!-- f -->" of
+            SOME (PDict [("a", PArray [PBool true])]) => Harness.check "between elements" true
+          | _ => Harness.check "between elements" false
+      val () = Harness.check "after the root element"
+                 (isSome (parseXml "<plist><true/></plist>\n<!-- end --><?pi?>\n"))
+      val () = checkNone "unterminated comment" "<array><!-- <true/></array>"
+      val () = checkString "CDATA is literal"
+                 ("<string>x &lt; <![CDATA[a<b &amp; </string>]]> y</string>", "x < a<b &amp; </string> y")
+      val () = checkNone "unterminated CDATA" "<string><![CDATA[a</string>"
+      val () = checkString "comment inside a string is dropped" ("<string>a<!-- </string> -->b</string>", "ab")
+      val () =
+        case inPlist "<dict><key><![CDATA[a&b]]></key><false/></dict>" of
+            SOME (PDict [("a&b", PBool false)]) => Harness.check "CDATA in a key" true
+          | _ => Harness.check "CDATA in a key" false
+
+      val () = section "Reals: exact round trip"
+      val () = checkRealTrip "1e-10" 1E~10
+      val () = checkRealTrip "one third" (1.0 / 3.0)
+      val () = checkRealTrip "0.1 + 0.2" (0.1 + 0.2)
+      val () = checkRealTrip "1e22" 1E22
+      val () = checkRealTrip "largest finite" Real.maxFinite
+      val () = checkRealTrip "smallest subnormal" Real.minPos
+      val () = checkRealTrip "negative zero" (Real.~ 0.0)
+      val () = checkRealTrip "infinity" Real.posInf
+      val () = checkRealTrip "negative infinity" Real.negInf
+      val () = checkRealTrip "NaN" (Real.posInf - Real.posInf)
+      val () = Harness.check "short reals keep the 9-decimal form"
+                 (String.isSubstring "<real>-4.500000000</real>" (toXmlString (PReal ~4.5)))
+      val () = Harness.check "other reals use the fewest digits"
+                 (String.isSubstring "<real>1.5e-10</real>" (toXmlString (PReal 1.5E~10)))
+      val () = Harness.check "infinity spelling"
+                 (String.isSubstring "<real>+infinity</real>" (toXmlString (PReal Real.posInf)))
+
+      val () = section "Reals: correctly rounded parsing"
+      val () = checkExact "8.41e21" ("8.41e21", 8410.0 * 1E18)
+      val () = checkExact "smallest subnormal" ("4.9e-324", Real.minPos)
+      val () = checkExact "400 fraction digits"
+                 ("0." ^ String.implode (List.tabulate (400, fn _ => #"1")), 1.0 / 9.0)
+      (* 2^53 + 1 lies halfway between two doubles: ties go to even *)
+      val () = checkExact "tie to even" ("9007199254740993", 9007199254740992.0)
+      fun zeros n = String.implode (List.tabulate (n, fn _ => #"0"))
+      val () = checkExact "tie to even, 900 trailing zeros"
+                 ("9007199254740993." ^ zeros 900, 9007199254740992.0)
+      val () = checkExact "tie to even, 900 trailing zeros and an exponent"
+                 ("9007199254740993" ^ zeros 900 ^ "e-900", 9007199254740992.0)
+      val () = checkExact "just above the tie"
+                 ("9007199254740993." ^ String.implode (List.tabulate (900, fn _ => #"0")) ^ "1",
+                  9007199254740994.0)
+      val () = checkExact "above the largest finite" ("1e309", Real.posInf)
+      val () = checkExact "below the smallest subnormal" ("1e-330", 0.0)
+      val () = checkExact "huge exponent" ("-1e9999999999", Real.negInf)
+      val () = checkExact "huge negative exponent" ("1e-99999999999999999999", 0.0)
+      val () = checkExact "zero with a huge exponent" ("0e2000000000", 0.0)
     in
       Harness.run ()
     end
