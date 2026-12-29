@@ -67,6 +67,8 @@ sig
   val eq : value * value -> bool        (* safe equality; real isn't an eqtype *)
   val parseXml : string -> value option (* NONE on any malformed input *)
   val toXmlString : value -> string     (* full document, prolog + DOCTYPE + <plist> *)
+  val toXml : value -> string option    (* NONE if a string, key or date has a character
+                                           XML 1.0 forbids, or is not UTF-8 *)
 end
 ```
 
@@ -142,14 +144,14 @@ examples/
   demo.sml     build + serialize a value; parse a fixed XML plist document
 test/
   harness.sml  shared assertion harness
-  test.sml     round-trip + fixed-document + edge-case vectors (84 checks)
+  test.sml     round-trip + fixed-document + edge-case vectors (114 checks)
   entry.sml / main.sml
 tools/polybuild  Poly/ML build wrapper
 ```
 
 ## Tests
 
-84 deterministic checks: round-trip (`parseXml` after `toXmlString`, compared
+114 deterministic checks: round-trip (`parseXml` after `toXmlString`, compared
 with `eq`) over hand-built `value` trees covering every variant -- scalars,
 `data` (base64, including all 256 byte values and edge-length inputs),
 nested arrays/dicts, duplicate dict keys, and big `IntInf` integers beyond

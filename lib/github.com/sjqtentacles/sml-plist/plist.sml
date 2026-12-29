@@ -48,23 +48,49 @@ struct
                    #"&" => "&amp;"
                  | #"<" => "&lt;"
                  | #">" => "&gt;"
+                 | #"\r" => "&#13;"  (* a raw one is read back as a line feed *)
                  | _ => String.str c)
       s
 
-  exception BadCharRef
+  exception BadRef
 
-  (* UTF-8 encoding of a code point; raises BadCharRef for anything outside
-     the XML 1.0 `Char` production *)
+  (* the XML 1.0 `Char` production *)
+  fun isXmlChar code =
+    code = 9 orelse code = 10 orelse code = 13
+    orelse (code >= 32 andalso code < 0xD800)
+    orelse (code >= 0xE000 andalso code < 0xFFFE)
+    orelse (code >= 0x10000 andalso code <= 0x10FFFF)
+
+  (* is s well-formed UTF-8 made only of characters XML 1.0 allows? *)
+  fun isXmlText s =
+    let
+      val n = String.size s
+      fun byte i = Char.ord (String.sub (s, i))
+      (* k continuation bytes from i; `least` excludes overlong forms *)
+      fun tail (i, 0, acc, least) =
+            acc >= least andalso isXmlChar acc andalso go i
+        | tail (i, k, acc, least) =
+            i < n andalso byte i div 64 = 2
+            andalso tail (i + 1, k - 1, acc * 64 + byte i mod 64, least)
+      and go i =
+        i >= n orelse
+        let val b = byte i
+        in
+          if b < 0x80 then isXmlChar b andalso go (i + 1)
+          else if b < 0xC0 then false
+          else if b < 0xE0 then tail (i + 1, 1, b - 0xC0, 0x80)
+          else if b < 0xF0 then tail (i + 1, 2, b - 0xE0, 0x800)
+          else b < 0xF8 andalso tail (i + 1, 3, b - 0xF0, 0x10000)
+        end
+    in go 0 end
+
+  (* UTF-8 encoding of a code point; raises BadRef unless isXmlChar *)
   fun utf8 code =
     let
       fun chr n = String.str (Char.chr n)
       fun tail n = chr (128 + n mod 64)
-      val ok = code = 9 orelse code = 10 orelse code = 13
-               orelse (code >= 32 andalso code < 0xD800)
-               orelse (code >= 0xE000 andalso code < 0xFFFE)
-               orelse (code >= 0x10000 andalso code <= 0x10FFFF)
     in
-      if not ok then raise BadCharRef
+      if not (isXmlChar code) then raise BadRef
       else if code < 0x80 then chr code
       else if code < 0x800 then chr (0xC0 + code div 64) ^ tail code
       else if code < 0x10000 then
@@ -86,16 +112,17 @@ struct
         if Char.isDigit c then Char.ord c - Char.ord #"0"
         else if hex andalso Char.isHexDigit c
         then Char.ord (Char.toLower c) - Char.ord #"a" + 10
-        else raise BadCharRef
+        else raise BadRef
       fun step (c, acc) =
         let val n = acc * base + digit c
-        in if n > 0x10FFFF then raise BadCharRef else n end
+        in if n > 0x10FFFF then raise BadRef else n end
     in
-      if digits = "" then raise BadCharRef
+      if digits = "" then raise BadRef
       else utf8 (List.foldl step 0 (String.explode digits))
     end
 
-  (* raises BadCharRef on an invalid numeric character reference *)
+  (* raises BadRef on an unknown entity, an invalid numeric character reference
+     or an `&` that starts neither *)
   fun unescapeText s =
     let
       val len = String.size s
@@ -105,12 +132,12 @@ struct
         else
           let
             fun findSemi j =
-              if j >= len orelse j - i > 12 then NONE
+              if j >= len then NONE
               else if String.sub (s, j) = #";" then SOME j
               else findSemi (j + 1)
           in
             case findSemi (i + 1) of
-                NONE => go (i + 1, "&" :: acc)
+                NONE => raise BadRef
               | SOME j =>
                   let val ent = String.substring (s, i + 1, j - i - 1)
                   in
@@ -123,7 +150,7 @@ struct
                       | _ =>
                           if String.size ent > 1 andalso String.sub (ent, 0) = #"#" then
                             go (j + 1, decodeCharRef (String.extract (ent, 1, NONE)) :: acc)
-                          else go (j + 1, "&" :: acc)
+                          else raise BadRef
                   end
           end
     in go (0, []) end
@@ -343,10 +370,19 @@ struct
     | valueToXml (PData bytes) = "<data>" ^ toBase64 bytes ^ "</data>"
     | valueToXml (PDate s) = "<date>" ^ escapeText s ^ "</date>"
 
+  fun isXmlValue (PDict kvs) =
+        List.all (fn (k, v) => isXmlText k andalso isXmlValue v) kvs
+    | isXmlValue (PArray vs) = List.all isXmlValue vs
+    | isXmlValue (PString s) = isXmlText s
+    | isXmlValue (PDate s) = isXmlText s
+    | isXmlValue _ = true
+
   fun toXmlString v =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     ^ "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     ^ "<plist version=\"1.0\">" ^ valueToXml v ^ "</plist>\n"
+
+  fun toXml v = if isXmlValue v then SOME (toXmlString v) else NONE
 
   (* ---------------------------------------------------------------- *)
   (* parsing *)
@@ -605,11 +641,13 @@ struct
                        NONE => raise PErr
                      | SOME bytes => PData bytes)
             | "date" =>
-                if selfClosing then raise PErr else PDate (trim (readTextUntilClose "date"))
+                if selfClosing then raise PErr else PDate (unescapeText (trim (readTextUntilClose "date")))
             | _ => raise PErr
         end
     in
       (let
+         (* a UTF-8 byte-order mark *)
+         val () = if startsWith "\239\187\191" then pos := 3 else ()
          val () = skipMisc ()
          val (name, selfClosing) = readOpenTag ()
          val () = if name <> "plist" then raise PErr else ()
