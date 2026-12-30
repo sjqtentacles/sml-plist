@@ -45,11 +45,21 @@ sig
 
   (* Parse a full XML plist document (prolog/DOCTYPE optional) into a value.
      NONE on any malformed input -- unknown tags, mismatched open/close tags,
-     unparseable numbers, invalid base64 in a <data> element, etc. *)
+     unknown entities, an `&` that starts no reference, unparseable numbers,
+     invalid base64 in a <data> element, etc. A leading UTF-8 byte-order mark
+     is skipped. CR LF and a lone CR are read as a line feed, as XML requires;
+     `&#13;` gives a carriage return. *)
   val parseXml : string -> value option
 
   (* Serialize a value as a complete XML plist document, including the
      `<?xml ...?>` prolog, the `<!DOCTYPE plist ...>` line, and the
-     `<plist version="1.0">` wrapper. *)
+     `<plist version="1.0">` wrapper. Strings, keys and dates are written as
+     they are, so the result is well-formed XML only if they are valid UTF-8
+     without the characters XML 1.0 forbids (most control characters);
+     `toXml` checks that. *)
   val toXmlString : value -> string
+
+  (* `toXmlString`, or NONE if a string, key or date cannot be written as
+     well-formed XML. *)
+  val toXml : value -> string option
 end

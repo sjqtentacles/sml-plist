@@ -215,6 +215,15 @@ struct
       val () = checkNone "NUL reference" "<string>&#0;</string>"
       val () = checkNone "non-hex digit" "<string>&#x4G;</string>"
       val () = checkNone "hex digit in decimal reference" "<string>&#4A;</string>"
+      val () = checkString "leading zeros" ("<string>&#x0000000000000041;</string>", "A")
+      val () = checkNone "unknown entity" "<string>x&bogus;y</string>"
+      val () = checkNone "entity names are case-sensitive" "<string>&AMP;</string>"
+      val () = checkNone "bare ampersand" "<string>a & b</string>"
+      val () = checkNone "unterminated entity" "<string>&amp</string>"
+      val () = checkNone "empty entity" "<string>&;</string>"
+      val () = checkNone "empty numeric reference" "<string>&#;</string>"
+      val () = checkNone "unknown entity in a key" "<dict><key>&bogus;</key><true/></dict>"
+      val () = checkNone "unknown entity in a date" "<date>&bogus;</date>"
       val () = checkNone "bad reference in a key" "<dict><key>&#0;</key><true/></dict>"
 
       val () = section "Comments, processing instructions and CDATA"
@@ -251,6 +260,53 @@ struct
                  (String.isSubstring "<real>1.5e-10</real>" (toXmlString (PReal 1.5E~10)))
       val () = Harness.check "infinity spelling"
                  (String.isSubstring "<real>+infinity</real>" (toXmlString (PReal Real.posInf)))
+
+      val () = section "Byte-order mark"
+      fun isTrue (SOME (PBool true)) = true
+        | isTrue _ = false
+      val bom = "\239\187\191"
+      val () = Harness.check "skipped at the start"
+                 (isTrue (parseXml (bom ^ "<plist><true/></plist>")))
+      val () = Harness.check "skipped before the prolog"
+                 (isTrue (parseXml (bom ^ toXmlString (PBool true))))
+      val () = Harness.check "only one, and only at the start"
+                 (not (Option.isSome (parseXml (bom ^ bom ^ "<plist><true/></plist>")))
+                  andalso not (Option.isSome (parseXml (" " ^ bom ^ "<plist><true/></plist>"))))
+
+      val () = section "Text that XML cannot carry"
+      val () = Harness.check "carriage return is written as a reference"
+                 (String.isSubstring "<string>a&#13;\nb</string>" (toXmlString (PString "a\r\nb")))
+      fun trips v =
+        case parseXml (toXmlString v) of SOME v' => eq (v, v') | NONE => false
+      val () = Harness.check "carriage return round-trips"
+                 (List.all trips [PString "a\r\nb", PDict [("k\r", PBool true)], PDate "a\rb & c"])
+      val () = checkString "CR LF is read as a line feed" ("<string>a\r\nb</string>", "a\nb")
+      val () = checkString "lone CR is read as a line feed" ("<string>\ra\r\r\nb\r</string>", "\na\n\nb\n")
+      val () = checkString "CR LF in CDATA" ("<string><![CDATA[a\r\nb]]></string>", "a\nb")
+      val () = checkString "CR written as a reference" ("<string>a&#13;\r\nb</string>", "a\r\nb")
+      val () = Harness.check "a CR LF file gains no carriage returns when rewritten"
+                 (case parseXml "<plist>\r\n<string>a\r\nb</string>\r\n</plist>\r\n" of
+                      SOME v => String.isSubstring "<string>a\nb</string>" (toXmlString v)
+                    | NONE => false)
+      fun writes name v = Harness.check name (toXml v = SOME (toXmlString v))
+      fun refuses name v = Harness.check name (toXml v = NONE)
+      val () = writes "tab, line feed and carriage return" (PString "\t\n\r ~\127")
+      val () = writes "1- to 4-byte UTF-8" (PString
+                 "A\194\128\223\191\224\160\128\237\159\191\238\128\128\239\191\189\240\144\128\128\244\143\191\191")
+      val () = writes "nested value" (PDict [("k", PArray [PInt 1, PReal 0.5, PDate "d"])])
+      val () = refuses "NUL" (PString "\000")
+      val () = refuses "control character in a key" (PDict [("a\031", PBool true)])
+      val () = refuses "control character in a nested date" (PArray [PDict [("d", PDate "\011")]])
+      val () = refuses "stray continuation byte" (PString "\128")
+      val () = refuses "truncated sequence" (PString "a\226\128")
+      val () = refuses "sequence cut by ASCII" (PString "\226\128a")
+      val () = refuses "overlong 2-byte form" (PString "\193\191")
+      val () = refuses "overlong 3-byte form" (PString "\224\159\191")
+      val () = refuses "overlong 4-byte form" (PString "\240\143\191\191")
+      val () = refuses "UTF-8 surrogate" (PString "\237\160\128")
+      val () = refuses "U+FFFE" (PString "\239\191\190")
+      val () = refuses "past U+10FFFF" (PString "\244\144\128\128")
+      val () = refuses "byte F8" (PString "\248\136\128\128\128")
 
       val () = section "Reals: correctly rounded parsing"
       val () = checkExact "8.41e21" ("8.41e21", 8410.0 * 1E18)
